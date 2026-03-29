@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useMemo } from 'react';
 import { useNavigate, useParams, useLocation } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
@@ -91,6 +91,20 @@ const RoomLockTimer = () => {
 ────────────────────────────────────────────── */
 const ConfirmationScreen = ({ result, booking, onDownloadInvoice, onBack }) => {
   const isCash = result.payment_method === 'cash_on_arrival';
+  const guestMeta = useMemo(() => {
+    if (!booking?.special_requests) return null;
+    try {
+      const parsed = JSON.parse(booking.special_requests);
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {
+      return null;
+    }
+    return null;
+  }, [booking?.special_requests]);
+
+  const leadPax = guestMeta?.lead_pax || null;
+  const passengers = Array.isArray(guestMeta?.passengers) ? guestMeta.passengers : [];
+
   return (
     <motion.div
       initial={{ opacity: 0, scale: 0.95 }}
@@ -157,6 +171,35 @@ const ConfirmationScreen = ({ result, booking, onDownloadInvoice, onBack }) => {
         </div>
       )}
 
+      {(leadPax || passengers.length > 0) && (
+        <div className="bg-gray-50 dark:bg-gray-800 rounded-2xl p-5 text-left space-y-3 text-sm">
+          <h3 className="font-semibold text-gray-900 dark:text-white">Guest Details</h3>
+          {leadPax && (
+            <div className="space-y-1 text-gray-700 dark:text-gray-300">
+              <p><span className="text-gray-500 dark:text-gray-400">Lead Passenger:</span> {leadPax.name || 'N/A'}</p>
+              <p><span className="text-gray-500 dark:text-gray-400">Date of Birth:</span> {leadPax.dob || 'N/A'}</p>
+              {(leadPax.phone || leadPax.email) && (
+                <p>
+                  <span className="text-gray-500 dark:text-gray-400">Contact:</span> {leadPax.phone || leadPax.email}
+                </p>
+              )}
+            </div>
+          )}
+          {passengers.length > 0 && (
+            <div>
+              <p className="text-gray-500 dark:text-gray-400 mb-1">Passengers</p>
+              <ul className="space-y-1 text-gray-700 dark:text-gray-300">
+                {passengers.map((p, idx) => (
+                  <li key={`${p.type || 'pax'}-${idx}`}>
+                    {idx + 1}. {p.name || 'N/A'} ({p.type || 'guest'})
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Email simulation */}
       <div className="bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-700 rounded-xl p-4 text-sm text-blue-800 dark:text-blue-200 text-left">
         📧 A confirmation email has been sent to <strong>{booking?.guest_email || booking?.user_email || 'your registered email address'}</strong>.
@@ -197,8 +240,9 @@ const PaymentPage = () => {
   const [paying, setPaying]         = useState(false);
   const [error, setError]           = useState(null);
   const [validationError, setValidationError] = useState(null);
-  const [method, setMethod]         = useState('card'); // 'card' | 'cash_on_arrival'
+  const [method, setMethod]         = useState('card'); // 'card' | 'cash_on_arrival' | 'stripe'
   const [result, setResult]         = useState(null);
+  const [stripeLoading, setStripeLoading] = useState(false);
 
   /* Card fields */
   const [cardNumber, setCardNumber] = useState('');
@@ -267,6 +311,26 @@ const PaymentPage = () => {
     setError(null);
     setValidationError(null);
 
+    // ── Stripe real checkout ──
+    if (method === 'stripe') {
+      setStripeLoading(true);
+      try {
+        const res = await paymentAPI.createSession(bookingId);
+        if (res.data?.success && res.data?.session_url) {
+          // Send confirmation email before redirecting
+          try { await paymentAPI.sendConfirmation(bookingId); } catch {}
+          window.location.href = res.data.session_url;
+          return;
+        }
+        throw new Error(res.data?.error || 'Failed to create Stripe session');
+      } catch (err) {
+        setError(err.data?.error || err.message || 'Stripe checkout failed. Try another method.');
+      } finally {
+        setStripeLoading(false);
+      }
+      return;
+    }
+
     if (method === 'card') {
       const errs = validateCard();
       if (Object.keys(errs).length > 0) { setFieldErrors(errs); return; }
@@ -286,6 +350,8 @@ const PaymentPage = () => {
       const res = await paymentAPI.simulate(payload);
       if (res.data?.success) {
         setResult(res.data);
+        // Send confirmation email after successful payment
+        try { await paymentAPI.sendConfirmation(bookingId); } catch {}
       } else {
         throw new Error(res.data?.error || 'Payment failed');
       }
@@ -326,6 +392,17 @@ const PaymentPage = () => {
     }
   };
 
+  const bookingGuestMeta = useMemo(() => {
+    if (!booking?.special_requests) return null;
+    try {
+      const parsed = JSON.parse(booking.special_requests);
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {
+      return null;
+    }
+    return null;
+  }, [booking?.special_requests]);
+
   /* ── Error screen ── */
   if (!loading && (error && !booking)) {
     return (
@@ -348,6 +425,7 @@ const PaymentPage = () => {
   const checkOut   = booking?.check_out ? new Date(booking.check_out).toLocaleDateString('en-PK', { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' }) : '—';
   const nights     = booking?.number_of_nights || 1;
   const adults     = booking?.adults || 1;
+  const children   = booking?.children || 0;
   const { brand }  = detectBrand(cardNumber);
 
   return (
@@ -421,9 +499,10 @@ const PaymentPage = () => {
                     <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-3">
                       Payment Method
                     </label>
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-3 gap-3">
                       {[
-                        { id: 'card', label: 'Credit / Debit Card', icon: FaCreditCard },
+                        { id: 'stripe', label: 'Stripe Checkout', icon: FaCreditCard },
+                        { id: 'card', label: 'Test Card', icon: FaCreditCard },
                         { id: 'cash_on_arrival', label: 'Cash on Arrival', icon: FaMoneyBillWave },
                       ].map(({ id, label, icon: Icon }) => (
                         <button
@@ -531,18 +610,33 @@ const PaymentPage = () => {
                         <p className="text-xs opacity-75">Note: Some hotels may require a card as guarantee. Please confirm with the hotel directly.</p>
                       </motion.div>
                     )}
+
+                    {method === 'stripe' && (
+                      <motion.div key="stripe" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+                        className="p-5 bg-indigo-50 dark:bg-indigo-900/20 border border-indigo-200 dark:border-indigo-700 rounded-xl text-sm text-indigo-800 dark:text-indigo-200 space-y-2">
+                        <p className="font-semibold flex items-center gap-2"><FaShieldAlt /> Stripe Secure Checkout</p>
+                        <p>You'll be securely redirected to Stripe's payment page to complete your transaction with real card processing.</p>
+                        <div className="flex items-center gap-3 mt-2 text-xs opacity-75">
+                          <span>✓ PCI DSS Compliant</span>
+                          <span>✓ 3D Secure</span>
+                          <span>✓ All major cards accepted</span>
+                        </div>
+                      </motion.div>
+                    )}
                   </AnimatePresence>
 
                   {/* Pay Button */}
                   <button
                     onClick={handlePay}
-                    disabled={paying}
+                    disabled={paying || stripeLoading}
                     className="w-full py-4 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 disabled:opacity-60 text-white font-bold rounded-xl transition-all shadow-lg flex items-center justify-center gap-3 text-base"
                   >
-                    {paying ? (
+                    {paying || stripeLoading ? (
                       <><FaSpinner className="animate-spin" /> Processing…</>
+                    ) : method === 'stripe' ? (
+                      <><FaShieldAlt /> Pay with Stripe</>
                     ) : method === 'card' ? (
-                      <><FaCreditCard /> Confirm & Pay</>
+                      <><FaCreditCard /> Confirm & Pay (Test)</>
                     ) : (
                       <><FaCheckCircle /> Confirm Booking</>
                     )}
@@ -585,7 +679,20 @@ const PaymentPage = () => {
                 {adults > 0 && (
                   <div className="flex items-center gap-3">
                     <FaUsers className="text-blue-500 flex-shrink-0" />
-                    <span className="text-gray-700 dark:text-gray-300">{adults} adult{adults > 1 ? 's' : ''}</span>
+                    <span className="text-gray-700 dark:text-gray-300">
+                      {adults} adult{adults > 1 ? 's' : ''}{children > 0 ? `, ${children} child${children > 1 ? 'ren' : ''}` : ''}
+                    </span>
+                  </div>
+                )}
+
+                {bookingGuestMeta?.lead_pax && (
+                  <div className="pt-2 border-t border-gray-100 dark:border-gray-700 text-xs text-gray-600 dark:text-gray-400 space-y-1">
+                    <p className="font-semibold text-gray-700 dark:text-gray-300">Lead Passenger</p>
+                    <p>{bookingGuestMeta.lead_pax.name || 'N/A'}</p>
+                    <p>DOB: {bookingGuestMeta.lead_pax.dob || 'N/A'}</p>
+                    {(bookingGuestMeta.lead_pax.phone || bookingGuestMeta.lead_pax.email) && (
+                      <p>Contact: {bookingGuestMeta.lead_pax.phone || bookingGuestMeta.lead_pax.email}</p>
+                    )}
                   </div>
                 )}
               </div>

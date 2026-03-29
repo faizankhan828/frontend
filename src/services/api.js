@@ -47,14 +47,14 @@ const AUTH_EXEMPT_PATHS = [
   '/auth/login/',
   '/auth/admin/login/',
   '/auth/verify-captcha/',
-  '/auth/api/signup-otp/',
-  '/auth/api/verify-signup-otp/',
-  '/auth/api/login-otp/',
-  '/auth/api/verify-login-otp/',
-  '/auth/api/resend-login-otp/',
-  '/auth/api/request-otp/',
-  '/auth/api/verify-password-reset-otp-only/',
-  '/auth/api/verify-password-reset-otp/',
+  '/auth/signup-otp/',
+  '/auth/verify-signup-otp/',
+  '/auth/login-otp/',
+  '/auth/verify-login-otp/',
+  '/auth/resend-login-otp/',
+  '/auth/request-otp/',
+  '/auth/verify-password-reset-otp-only/',
+  '/auth/verify-password-reset-otp/',
   '/auth/google/login/',
   '/auth/chat/',
 ];
@@ -174,30 +174,34 @@ export const authAPI = {
   login: (credentials) => api.post('/auth/login/', credentials),
   adminLogin: (credentials) => api.post('/auth/admin/login/', credentials),
   verifyCaptcha: (token) => api.post('/auth/verify-captcha/', { token }),
-  signupOtp: (userData) => api.post('/auth/api/signup-otp/', userData),
-  verifySignupOtp: (payload) => api.post('/auth/api/verify-signup-otp/', payload),
-  loginOtp: (credentials) => api.post('/auth/api/login-otp/', credentials),
-  resendLoginOtp: (payload) => api.post('/auth/api/resend-login-otp/', payload),
-  verifyLoginOtp: (payload) => api.post('/auth/api/verify-login-otp/', payload),
-  requestPasswordResetOtp: (payload) => api.post('/auth/api/request-otp/', payload),
-  verifyPasswordResetOtpOnly: (payload) => api.post('/auth/api/verify-password-reset-otp-only/', payload),
-  resetPasswordWithOtp: (payload) => api.post('/auth/api/verify-password-reset-otp/', payload),
+  signupOtp: (userData) => api.post('/auth/signup-otp/', userData),
+  verifySignupOtp: (payload) => api.post('/auth/verify-signup-otp/', payload),
+  loginOtp: (credentials) => api.post('/auth/login-otp/', credentials),
+  resendLoginOtp: (payload) => api.post('/auth/resend-login-otp/', payload),
+  verifyLoginOtp: (payload) => api.post('/auth/verify-login-otp/', payload),
+  requestPasswordResetOtp: (payload) => api.post('/auth/request-otp/', payload),
+  verifyPasswordResetOtpOnly: (payload) => api.post('/auth/verify-password-reset-otp-only/', payload),
+  resetPasswordWithOtp: (payload) => api.post('/auth/verify-password-reset-otp/', payload),
   googleLogin: (payload) => api.post('/auth/google/login/', payload),
 };
 
 export const chatAPI = {
-  sendMessage: (message) => {
-    return axios.post(`${API_BASE_URL}/auth/chat/`, { message }, {
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      timeout: 30000, // 30 seconds for AI responses
-    }).catch(error => {
+  sendMessage: (message, sessionId = 'default') => {
+    const headers = { 'Content-Type': 'application/json' };
+    // Attach auth token if available so backend can create bookings
+    const token = localStorage.getItem('access_token');
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+    return axios.post(
+      `${API_BASE_URL}/auth/chat/`,
+      { message, session_id: sessionId },
+      { headers, timeout: 75000 },
+    ).catch(error => {
       console.error('Chat error:', error);
-      throw {
-        message: error.response?.data?.error || 'Failed to get response. Please try again.',
-        status: error.response?.status || 'error'
-      };
+      throw new Error(
+        error.response?.data?.error || 'Failed to get response. Please try again.'
+      );
     });
   },
 };
@@ -246,15 +250,19 @@ export const bookingAPI = {
     return api.post('/bookings/', bookingData);
   },
   updateBookingStatus: (id, status) => api.patch(`/bookings/${id}/`, { status }),
-  cancelBooking: (id) => {
+  cancelBooking: (id, reason = '') => {
     cache.delete('bookings_my');
-    return api.post(`/bookings/${id}/cancel/`);
+    return api.post(`/bookings/${id}/cancel/`, { reason });
+  },
+  markRefund: (id) => {
+    return api.post(`/bookings/${id}/mark-refund/`);
   },
   confirmPayment: (bookingId) => {
     cache.delete('bookings_my');
     return api.post(`/bookings/${bookingId}/confirm_payment/`);
   },
   getBooking: (id) => api.get(`/bookings/${id}/`),
+  getAnalytics: (params = {}) => api.get('/bookings/analytics/', { params }),
   createScrapedBooking: (bookingData) => {
     cache.delete('bookings_my');
     return api.post('/bookings/scraped/', bookingData);
@@ -264,11 +272,86 @@ export const bookingAPI = {
 export const paymentAPI = {
   createSession: (bookingId) => api.post('/payments/create-session/', { booking_id: bookingId }),
   getBookingStatus: (bookingId) => api.get(`/payments/booking/${bookingId}/status/`),
+  simulate: (payload) => api.post('/payments/simulate/', payload),
+  invoice: (bookingId) => api.get(`/payments/booking/${bookingId}/invoice/`, { responseType: 'text' }),
+  breakdown: (bookingId) => api.get(`/payments/booking/${bookingId}/breakdown/`),
+  sendConfirmation: (bookingId) => api.post(`/payments/booking/${bookingId}/send-confirmation/`),
 };
 
 export const recommendationAPI = {
   getRecommendations: (preferences) => api.post('/recommendations/', preferences, { timeout: 120000 }),
   getDefaultRecommendations: () => api.get('/recommendations/', { timeout: 120000 }),
+  // AI Recommendation flow
+  startSession: () => api.post('/recommendations/start/', {}, { timeout: 15000 }),
+  submitAnswer: (sessionId, answer) => api.post('/recommendations/answer/', { session_id: sessionId, answer }, { timeout: 30000 }),
+  getStatus: (sessionId) => api.get(`/recommendations/status/${sessionId}/`, { timeout: 10000 }),
+  getResults: (sessionId) => api.get(`/recommendations/results/${sessionId}/`, { timeout: 15000 }),
+};
+
+export const scraperAPI = {
+  /** Enqueue a scrape job — returns immediately with job_id and optional cached hotels */
+  scrapeHotels: (payload) => api.post('/scraper/scrape-hotels/', payload),
+  /** Lightweight poll for job progress */
+  jobStatus: (jobId) => api.get(`/scraper/job-status/${jobId}/`),
+  /** Fetch full results when job is COMPLETED */
+  jobResults: (jobId) => api.get(`/scraper/results/${jobId}/`),
+  /** Supported destinations */
+  destinations: () => api.get('/scraper/destinations/'),
+  /** Health / diagnostic check */
+  test: () => api.post('/scraper/test/'),
+};
+
+export const itineraryAPI = {
+  list: () => api.get('/itineraries/'),
+  generate: (data) => api.post('/itineraries/generate/', data, { timeout: 120000 }),
+  update: (id, data) => api.patch(`/itineraries/${id}/`, data),
+  regenerateDay: (id, dayIndex) => api.post(`/itineraries/${id}/regenerate-day/`, { day_index: dayIndex }),
+  regenerateFull: (id, data) => api.post(`/itineraries/${id}/regenerate-full/`, data),
+  replacePlace: (id, dayIndex, itemIndex, replacement) => api.post(`/itineraries/${id}/replace-place/`, { day_index: dayIndex, item_index: itemIndex, replacement }),
+  removePlace: (id, dayIndex, itemIndex) => api.post(`/itineraries/${id}/remove-place/`, { day_index: dayIndex, item_index: itemIndex }),
+  lockPlace: (id, placeId, locked) => api.post(`/itineraries/${id}/lock-place/`, { place_id: placeId, locked }),
+  reorder: (id, data) => api.post(`/itineraries/${id}/reorder/`, data),
+};
+
+export const notificationAPI = {
+  list: (params) => api.get('/auth/notifications/', { params }),
+  unreadCount: () => api.get('/auth/notifications/count/'),
+  markRead: (id) => api.post(id ? `/auth/notifications/${id}/read/` : '/auth/notifications/read/'),
+  markAllRead: () => api.post('/auth/notifications/read/'),
+  deleteOne: (id) => api.delete(`/auth/notifications/${id}/delete/`),
+  clearRead: () => api.post('/auth/notifications/clear/'),
+};
+
+export const reviewAPI = {
+  // CRUD
+  list: (params) => api.get('/reviews/', { params }),
+  get: (id) => api.get(`/reviews/${id}/`),
+  create: (data) => api.post('/reviews/', data),
+  update: (id, data) => api.patch(`/reviews/${id}/`, data),
+  delete: (id) => api.delete(`/reviews/${id}/`),
+  // User's reviews
+  myReviews: () => api.get('/reviews/my-reviews/'),
+  // Helpful vote toggle
+  helpful: (id) => api.post(`/reviews/${id}/helpful/`),
+  // Staff reply
+  reply: (id, content) => api.post(`/reviews/${id}/reply/`, { content }),
+  // Analytics for a hotel
+  analytics: (hotelId) => api.get(`/reviews/analytics/${hotelId}/`),
+  // Autocorrect
+  autocorrect: (text) => api.post('/reviews/autocorrect/', { text }),
+  applyCorrections: (text, corrections) => api.post('/reviews/apply-corrections/', { text, corrections }),
+  // Check if user can review a booking
+  canReview: (bookingId) => api.get(`/reviews/can-review/${bookingId}/`),
+  // Bookings eligible for review (auto-completes past bookings server-side)
+  reviewableBookings: () => api.get('/reviews/reviewable-bookings/'),
+  // Upload review photos to Cloudinary
+  uploadPhotos: (files) => {
+    const formData = new FormData();
+    files.forEach((file) => formData.append('images', file));
+    return api.post('/reviews/upload-photos/', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    });
+  },
 };
 
 export default api;
